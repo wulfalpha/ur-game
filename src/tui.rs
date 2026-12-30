@@ -1,9 +1,9 @@
 //! Terminal front end: the event loop around [`App`] and [`crate::ui`].
 
-use crate::app::App;
+use crate::app::{App, Key};
 use crate::ui;
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -35,7 +35,7 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, start: Instant) -> 
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
-            app.handle_key(key, start.elapsed());
+            app.handle_key(translate_key(key), start.elapsed());
         }
         app.update(start.elapsed());
         if let Some(text) = app.clipboard.take() {
@@ -43,6 +43,30 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, start: Instant) -> 
         }
     }
     Ok(())
+}
+
+fn translate_key(key: KeyEvent) -> Key {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
+    {
+        return Key::CtrlC;
+    }
+    match key.code {
+        KeyCode::Up => Key::Up,
+        KeyCode::Down => Key::Down,
+        KeyCode::Left => Key::Left,
+        KeyCode::Right => Key::Right,
+        KeyCode::Tab => Key::Tab,
+        KeyCode::BackTab => Key::BackTab,
+        KeyCode::Enter => Key::Enter,
+        KeyCode::Char(' ') => Key::Space,
+        KeyCode::Esc => Key::Esc,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
+        KeyCode::End => Key::End,
+        KeyCode::F(1) => Key::Help,
+        KeyCode::Char(c) => Key::Char(c),
+        _ => Key::Other,
+    }
 }
 
 /// Put `text` on the clipboard. OSC 52 asks the terminal to do it, which
@@ -61,5 +85,39 @@ fn copy_to_clipboard(text: &str) {
             let _ = stdin.write_all(text.as_bytes());
         }
         let _ = child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translates_crossterm_keys_to_app_keys() {
+        assert_eq!(
+            translate_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Key::CtrlC
+        );
+        assert_eq!(
+            translate_key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL)),
+            Key::CtrlC
+        );
+        assert_eq!(
+            translate_key(KeyEvent::from(KeyCode::Char(' '))),
+            Key::Space
+        );
+        assert_eq!(translate_key(KeyEvent::from(KeyCode::F(1))), Key::Help);
+        assert_eq!(
+            translate_key(KeyEvent::from(KeyCode::BackTab)),
+            Key::BackTab
+        );
+        assert_eq!(
+            translate_key(KeyEvent::from(KeyCode::Char('h'))),
+            Key::Char('h')
+        );
+        assert_eq!(
+            translate_key(KeyEvent::from(KeyCode::Backspace)),
+            Key::Other
+        );
     }
 }

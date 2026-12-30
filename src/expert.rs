@@ -49,6 +49,8 @@ struct Slot {
     path: Option<PathBuf>,
     /// Looked for a saved table already.
     checked: AtomicBool,
+    /// Whether a caller asked to solve (not just load from disk).
+    solve_requested: Arc<AtomicBool>,
     notices: Arc<Mutex<Vec<String>>>,
     cache_warned: Arc<AtomicBool>,
 }
@@ -65,6 +67,7 @@ impl Slot {
             status: Arc::new(Mutex::new(status)),
             path,
             checked: AtomicBool::new(false),
+            solve_requested: Arc::new(AtomicBool::new(false)),
             notices: Arc::new(Mutex::new(Vec::new())),
             cache_warned: Arc::new(AtomicBool::new(false)),
         }
@@ -79,6 +82,9 @@ impl Slot {
             Ok(s) => s,
             Err(_) => return,
         };
+        if solve {
+            self.solve_requested.store(true, Ordering::Release);
+        }
         if *status != Status::Idle {
             return;
         }
@@ -87,6 +93,7 @@ impl Slot {
         let shared = Arc::clone(&self.status);
         let path = self.path.clone();
         let rules = self.rules;
+        let solve_requested = Arc::clone(&self.solve_requested);
         let notices = Arc::clone(&self.notices);
         let cache_warned = Arc::clone(&self.cache_warned);
         let set = move |s: Status| {
@@ -94,6 +101,7 @@ impl Slot {
                 *status = s;
             }
         };
+        let status_for_check = Arc::clone(&self.status);
         std::thread::spawn(move || {
             let _permit = TABLE_WORK.lock().unwrap_or_else(|e| e.into_inner());
             set(Status::Loading);
@@ -113,10 +121,9 @@ impl Slot {
                     Err(_) => {}
                 }
             }
-            if !solve {
-                return set(Status::Idle);
+            if !finish_loading_miss(&status_for_check, &solve_requested) {
+                return;
             }
-            set(Status::Solving(0.0));
             let table = solver::solve(rules, |f| set(Status::Solving(f)));
             // Install before saving: a cache failure must never discard a solve.
             solver::install(table);
@@ -133,6 +140,19 @@ impl Slot {
 
 // One table operation at a time, including loads and retries, to bound peak memory.
 static TABLE_WORK: Mutex<()> = Mutex::new(());
+
+/// Decide under the status lock whether a missed cache load should proceed to
+/// solving or return to `Idle`. Holding the lock closes the race with a
+/// concurrent `prepare()` call.
+fn finish_loading_miss(status: &Mutex<Status>, solve_requested: &AtomicBool) -> bool {
+    let mut guard = status.lock().unwrap_or_else(|e| e.into_inner());
+    if !solve_requested.load(Ordering::Acquire) {
+        *guard = Status::Idle;
+        return false;
+    }
+    *guard = Status::Solving(0.0);
+    true
+}
 
 fn save_table(path: Option<&Path>, write: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
     let path = path.ok_or_else(|| io::Error::other("no data directory available"))?;
@@ -196,6 +216,7 @@ impl Expert {
             status: Arc::new(Mutex::new(status.clone())),
             path: None,
             checked: AtomicBool::new(true),
+            solve_requested: Arc::new(AtomicBool::new(false)),
             notices: Arc::new(Mutex::new(Vec::new())),
             cache_warned: Arc::new(AtomicBool::new(false)),
         };
@@ -326,12 +347,39 @@ mod tests {
             assert_eq!(expert.status(rules), Status::Queued);
             assert!(expert.busy(rules));
             assert!(expert.note(rules).unwrap().contains("waiting"));
-            // Repeated requests do not spawn another job or overwrite the queue state.
-            expert.prepare(rules);
+            // Repeated load requests do not spawn another job or overwrite the queue state.
+            expert.slot(rules).start(false);
             assert_eq!(expert.status(rules), Status::Queued);
         }
         drop(permit);
         wait_until(|| Rules::ALL.iter().all(|&r| expert.status(r) == Status::Idle));
+    }
+
+    #[test]
+    fn prepare_upgrades_a_queued_load_into_a_solve_request() {
+        let permit = TABLE_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let expert = Expert {
+            slots: Rules::ALL.map(|rules| Slot::new(rules, None, Status::Idle)),
+        };
+        let slot = expert.slot(Rules::Masters);
+        slot.start(false);
+        assert_eq!(expert.status(Rules::Masters), Status::Queued);
+        assert!(!slot.solve_requested.load(Ordering::Acquire));
+
+        // Asking for Expert while a cache-only check is queued must not be dropped.
+        expert.prepare(Rules::Masters);
+        assert_eq!(expert.status(Rules::Masters), Status::Queued);
+        assert!(slot.solve_requested.load(Ordering::Acquire));
+
+        // Verify the post-load transition directly without triggering a full solve.
+        let status = Mutex::new(Status::Loading);
+        assert!(finish_loading_miss(&status, &slot.solve_requested));
+        assert_eq!(*status.lock().unwrap(), Status::Solving(0.0));
+
+        // Reset before releasing the work permit so the test worker returns to Idle.
+        slot.solve_requested.store(false, Ordering::Release);
+        drop(permit);
+        wait_until(|| expert.status(Rules::Masters) == Status::Idle);
     }
 
     #[test]

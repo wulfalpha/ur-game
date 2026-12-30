@@ -108,11 +108,10 @@ mod tests {
     #[test]
     fn cli_overrides_are_temporary_and_ui_changes_survive_restart() {
         use crate::{
-            app::{App, MenuItem, Time},
+            app::{App, Key, MenuItem, Time},
             cli::Cli,
         };
         use clap::Parser;
-        use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
         let dir = std::env::temp_dir().join(format!("ur-preferences-{}", std::process::id()));
         let path = dir.join("preferences.txt");
@@ -125,20 +124,20 @@ mod tests {
         assert_eq!(load(&path), original);
 
         // Changing volume must not accidentally persist the CLI mute or animation overrides.
-        app.handle_key(KeyEvent::from(KeyCode::Char('-')), Time::ZERO);
+        app.handle_key(Key::Char('-'), Time::ZERO);
         let saved = load(&path);
         assert!(saved.sound && saved.animations);
         assert!((saved.volume - 0.4).abs() < 0.001);
 
         // Explicit toggles persist individually.
-        app.handle_key(KeyEvent::from(KeyCode::Char('m')), Time::ZERO);
-        app.handle_key(KeyEvent::from(KeyCode::Char('m')), Time::ZERO);
+        app.handle_key(Key::Char('m'), Time::ZERO);
+        app.handle_key(Key::Char('m'), Time::ZERO);
         app.menu_selected = MenuItem::Animation;
-        app.handle_key(KeyEvent::from(KeyCode::Right), Time::ZERO);
-        app.handle_key(KeyEvent::from(KeyCode::Right), Time::ZERO);
+        app.handle_key(Key::Right, Time::ZERO);
+        app.handle_key(Key::Right, Time::ZERO);
         app.screen = crate::app::Screen::Game;
         app.game = ur_game::game::GameState::with_rules(Rules::Masters);
-        app.handle_key(KeyEvent::from(KeyCode::Char('p')), Time::ZERO);
+        app.handle_key(Key::Char('p'), Time::ZERO);
         let mut reopened = App::new(10);
         reopened.use_preferences(path.clone());
         assert!(!reopened.sound_enabled && !reopened.animations);

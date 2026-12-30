@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.1 — 2026-12-30
+
+### Fixes
+
+- Decoupled shared application state and the window front end from `crossterm` by introducing a front-end-agnostic `Key` type and semantic UI actions; terminal key translation now lives strictly in the TUI loop.
+- Resolved the `P` keybinding conflict in Masters review so `P` consistently toggles route overlays everywhere, and made single-letter shortcuts case-insensitive so Caps Lock no longer breaks controls.
+- Repositioned the window's `Paths (P)` button and scaled top status text to prevent overlap in Masters games, and forwarded `Ctrl+C` in the window front end.
+- Stopped advertising `P paths` in the terminal footer during Finkel games.
+- Fixed an Expert queue race where choosing Expert while a cache-only check was queued could drop the solve request.
+- Preserved hint tallies/logs and committed in-flight moves when leaving to the menu via `Esc` and continuing.
+- Made leaderboard writes atomic via temporary file rename, matching game saves and preferences.
+
 ## 0.2.0 — 2026-11-21
 
 ### Play and learn

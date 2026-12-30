@@ -315,7 +315,9 @@ pub fn store(path: &Path, board: &Leaderboards) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    fs::write(path, board.to_text())
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, board.to_text())?;
+    fs::rename(tmp, path)
 }
 
 #[cfg(test)]

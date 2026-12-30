@@ -1,8 +1,9 @@
-//! Application state and game flow for the terminal front end.
+//! Application state and game flow shared by both front ends.
 //!
-//! Nothing here touches the terminal: `App` takes key events and the current
-//! time, and exposes state for `ui` to draw. Computer turns are paced with
-//! deadlines so a human can follow what the AI does.
+//! Nothing here touches the terminal or window: `App` takes front-end-agnostic
+//! [`Key`] inputs, semantic UI actions, and the current time, and exposes state
+//! for the front ends to draw. Computer turns are paced with deadlines so a
+//! human can follow what the AI does.
 //!
 //! Animations (tumbling dice, pieces hopping square by square) are purely
 //! presentational: the throw and the move are decided up front, and the
@@ -16,7 +17,6 @@ use crate::sound::Cue;
 use crate::stats::{self, Leaderboards};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
 use std::time::Duration;
 use ur_game::ai::{self, Difficulty};
@@ -57,6 +57,28 @@ const GOOD_LOSS: [f64; 2] = [0.5, 0.5];
 const MISTAKE_LOSS: [f64; 2] = [3.0, 2.0];
 /// How often to check whether the Expert is ready to play.
 const EXPERT_POLL: Time = Time::from_millis(250);
+
+/// Front-end-agnostic keyboard input, shared by the window and terminal UIs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Up,
+    Down,
+    Left,
+    Right,
+    Tab,
+    BackTab,
+    Enter,
+    Space,
+    Esc,
+    PageUp,
+    PageDown,
+    End,
+    Help,
+    Char(char),
+    CtrlC,
+    /// Any other key press (e.g., to dismiss the help overlay).
+    Other,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Controller {
@@ -707,9 +729,171 @@ impl App {
         }
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent, now: Time) {
+    pub fn toggle_sound(&mut self) {
+        self.sound_enabled = !self.sound_enabled;
+        self.preferences.sound = self.sound_enabled;
+        self.save_preferences();
+        self.sound_cues.clear();
+    }
+
+    pub fn adjust_volume(&mut self, delta: f32) {
+        self.sound_volume = (self.sound_volume + delta).clamp(0.0, 1.0);
+        self.preferences.volume = self.sound_volume;
+        self.save_preferences();
+    }
+
+    pub fn toggle_paths(&mut self) {
+        if self.screen == Screen::Game && self.game.rules() == Rules::Masters {
+            self.show_paths = !self.show_paths;
+            self.preferences.show_paths = self.show_paths;
+            self.save_preferences();
+        }
+    }
+
+    pub fn open_help(&mut self) {
+        self.show_help = true;
+    }
+
+    pub fn leave_leaderboard(&mut self) {
+        if self.screen == Screen::Leaderboard {
+            self.screen = Screen::Menu;
+            self.cue(Cue::Menu);
+        }
+    }
+
+    /// Leave the game screen for the menu, finishing any in-flight move
+    /// animation first so `Esc -> Continue` cannot undo a committed move.
+    pub fn return_to_menu(&mut self, now: Time) {
         self.now = now;
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if self.review.is_some() {
+            self.leave_review();
+        }
+        if let Phase::Moving { roll, option, .. } = self.phase {
+            self.commit(roll, option, now);
+        }
+        self.screen = Screen::Menu;
+        self.deadline = None;
+        if self.resumable.is_some() {
+            self.menu_selected = MenuItem::Continue;
+        }
+    }
+
+    /// Step the selected menu setting (`Light`, `Dark`, `Rules`, `Animation`)
+    /// backward (`-1`) or forward (`1`).
+    pub fn step_menu_item(&mut self, step: isize) {
+        if self.screen != Screen::Menu {
+            return;
+        }
+        let before = (self.controllers, self.animations, self.rules);
+        match self.menu_selected {
+            MenuItem::Light => self.controllers[0] = self.controllers[0].cycle(step),
+            MenuItem::Dark => self.controllers[1] = self.controllers[1].cycle(step),
+            MenuItem::Rules => {
+                let all = Rules::ALL;
+                let i = all.iter().position(|&r| r == self.rules).unwrap_or(0);
+                self.rules = all[(i as isize + step).rem_euclid(all.len() as isize) as usize];
+                self.preferences.rules = self.rules;
+                self.save_preferences();
+            }
+            MenuItem::Animation => {
+                self.animations = !self.animations;
+                self.preferences.animations = self.animations;
+                self.save_preferences();
+            }
+            _ => {}
+        }
+        if before != (self.controllers, self.animations, self.rules) {
+            self.cue(Cue::Menu);
+        }
+    }
+
+    /// Activate the currently selected menu row.
+    pub fn activate_menu_item(&mut self, now: Time) {
+        self.now = now;
+        if self.screen != Screen::Menu {
+            return;
+        }
+        let before = (
+            self.controllers,
+            self.animations,
+            self.screen,
+            self.rules,
+            self.should_quit,
+        );
+        match self.menu_selected {
+            MenuItem::Light | MenuItem::Dark | MenuItem::Rules | MenuItem::Animation => {
+                self.step_menu_item(1);
+                return;
+            }
+            MenuItem::Continue => {
+                self.resume(now);
+            }
+            MenuItem::Leaderboard => {
+                self.leaderboard_rules = self.rules;
+                self.screen = Screen::Leaderboard;
+            }
+            MenuItem::Start => self.new_game(now),
+            MenuItem::Quit => self.should_quit = true,
+        }
+        if before
+            != (
+                self.controllers,
+                self.animations,
+                self.screen,
+                self.rules,
+                self.should_quit,
+            )
+        {
+            self.cue(Cue::Menu);
+        }
+    }
+
+    /// Roll the dice, skip the dice tumble, or continue past a no-moves roll.
+    pub fn dice_action(&mut self, now: Time) {
+        self.now = now;
+        if self.screen != Screen::Game || self.show_help || self.review.is_some() {
+            return;
+        }
+        match self.phase {
+            Phase::Rolling { .. } => {
+                self.deadline = None;
+                self.advance(now);
+            }
+            Phase::AwaitRoll if self.current_is_human() => self.roll(now),
+            Phase::NoMoves { .. } if self.current_is_human() => self.pass(now),
+            _ => {}
+        }
+    }
+
+    /// Request a hint for the current human move choice.
+    pub fn request_hint(&mut self) {
+        if self.screen == Screen::Game && self.review.is_none() && self.current_is_human() {
+            self.show_hint();
+        }
+    }
+
+    /// Reveal the current practice position without submitting a retry.
+    pub fn reveal_practice(&mut self) {
+        if self.review_concealed() {
+            self.reveal_review(None);
+        }
+    }
+
+    /// Enter review directly in practice mode from a finished game.
+    pub fn start_practice(&mut self) {
+        if self.start_review() {
+            self.toggle_review_practice();
+        }
+    }
+
+    pub fn handle_key(&mut self, key: Key, now: Time) {
+        self.now = now;
+        let key = match key {
+            Key::Char(' ') => Key::Space,
+            Key::Char(c) => Key::Char(c.to_ascii_lowercase()),
+            other => other,
+        };
+        if key == Key::CtrlC {
             self.should_quit = true;
             return;
         }
@@ -717,56 +901,42 @@ impl App {
             self.show_help = false;
             return;
         }
-        match key.code {
-            KeyCode::Char('p' | 'P')
+        match key {
+            Key::Char('p')
                 if self.screen == Screen::Game && self.game.rules() == Rules::Masters =>
             {
-                self.show_paths = !self.show_paths;
-                self.preferences.show_paths = self.show_paths;
-                self.save_preferences();
+                self.toggle_paths();
                 return;
             }
-            KeyCode::Char('t' | 'T') => {
+            Key::Char('t') => {
                 self.expert.retry_saving();
                 return;
             }
-            KeyCode::Char('m') => {
-                self.sound_enabled = !self.sound_enabled;
-                self.preferences.sound = self.sound_enabled;
-                self.save_preferences();
-                self.sound_cues.clear();
+            Key::Char('m') => {
+                self.toggle_sound();
                 return;
             }
-            KeyCode::Char('-' | '+') => {
-                let delta = if key.code == KeyCode::Char('-') {
-                    -0.1
-                } else {
-                    0.1
-                };
-                self.sound_volume = (self.sound_volume + delta).clamp(0.0, 1.0);
-                self.preferences.volume = self.sound_volume;
-                self.save_preferences();
+            Key::Char('-' | '+') => {
+                let delta = if key == Key::Char('-') { -0.1 } else { 0.1 };
+                self.adjust_volume(delta);
                 return;
             }
-            KeyCode::Char('?') | KeyCode::F(1) => {
-                self.show_help = true;
+            Key::Char('?') | Key::Help => {
+                self.open_help();
                 return;
             }
-            KeyCode::Char('q') => {
+            Key::Char('q') => {
                 self.should_quit = true;
                 return;
             }
             _ => {}
         }
         match self.screen {
-            Screen::Menu => self.menu_key(key.code, now),
-            Screen::Game => self.game_key(key.code, now),
-            Screen::Leaderboard => match key.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ') => {
-                    self.screen = Screen::Menu;
-                    self.cue(Cue::Menu);
-                }
-                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Char('h' | 'l') => {
+            Screen::Menu => self.menu_key(key, now),
+            Screen::Game => self.game_key(key, now),
+            Screen::Leaderboard => match key {
+                Key::Esc | Key::Enter | Key::Space => self.leave_leaderboard(),
+                Key::Left | Key::Right | Key::Tab | Key::Char('h' | 'l') => {
                     self.switch_leaderboard_rules();
                 }
                 _ => {}
@@ -831,112 +1001,61 @@ impl App {
         self.push_log(message);
     }
 
-    fn menu_key(&mut self, code: KeyCode, now: Time) {
-        let before = (
-            self.menu_selected,
-            self.controllers,
-            self.animations,
-            self.screen,
-            self.rules,
-        );
+    fn menu_key(&mut self, key: Key, now: Time) {
         let items = self.menu_items();
         let n = items.len();
         let i = items
             .iter()
             .position(|&m| m == self.menu_selected)
             .unwrap_or(0);
-        let item = items[i];
-        match code {
-            KeyCode::Up | KeyCode::Char('k') => self.menu_selected = items[(i + n - 1) % n],
-            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                self.menu_selected = items[(i + 1) % n]
+        match key {
+            Key::Up | Key::Char('k') => {
+                self.menu_selected = items[(i + n - 1) % n];
+                self.cue(Cue::Menu);
             }
-            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter => {
-                let step = if code == KeyCode::Left { -1 } else { 1 };
-                match item {
-                    MenuItem::Light => self.controllers[0] = self.controllers[0].cycle(step),
-                    MenuItem::Dark => self.controllers[1] = self.controllers[1].cycle(step),
-                    MenuItem::Rules => {
-                        let all = Rules::ALL;
-                        let i = all.iter().position(|&r| r == self.rules).unwrap_or(0);
-                        self.rules =
-                            all[(i as isize + step).rem_euclid(all.len() as isize) as usize];
-                        self.preferences.rules = self.rules;
-                        self.save_preferences();
-                    }
-                    MenuItem::Animation => {
-                        self.animations = !self.animations;
-                        self.preferences.animations = self.animations;
-                        self.save_preferences();
-                    }
-                    MenuItem::Continue if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) => {
-                        self.resume(now);
-                    }
-                    MenuItem::Leaderboard
-                        if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) =>
-                    {
-                        self.leaderboard_rules = self.rules;
-                        self.screen = Screen::Leaderboard;
-                    }
-                    MenuItem::Start if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) => {
-                        self.new_game(now)
-                    }
-                    MenuItem::Quit if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) => {
-                        self.should_quit = true
-                    }
-                    _ => {}
-                }
+            Key::Down | Key::Char('j') | Key::Tab => {
+                self.menu_selected = items[(i + 1) % n];
+                self.cue(Cue::Menu);
             }
-            KeyCode::Esc => self.should_quit = true,
+            Key::Left => self.step_menu_item(-1),
+            Key::Right => self.step_menu_item(1),
+            Key::Space | Key::Enter => self.activate_menu_item(now),
+            Key::Esc => self.should_quit = true,
             _ => {}
-        }
-        let after = (
-            self.menu_selected,
-            self.controllers,
-            self.animations,
-            self.screen,
-            self.rules,
-        );
-        if before != after {
-            self.cue(Cue::Menu);
         }
     }
 
-    fn game_key(&mut self, code: KeyCode, now: Time) {
+    fn game_key(&mut self, key: Key, now: Time) {
         if self.review.is_some() {
-            return self.review_key(code);
+            return self.review_key(key);
         }
-        if code == KeyCode::Esc {
-            self.screen = Screen::Menu;
-            self.deadline = None;
-            if self.resumable.is_some() {
-                self.menu_selected = MenuItem::Continue;
-            }
+        if key == Key::Esc {
+            self.return_to_menu(now);
             return;
         }
-        match code {
-            KeyCode::PageUp | KeyCode::Char('[') => {
+        match key {
+            Key::PageUp | Key::Char('[') => {
                 return self.scroll_log(LOG_SCROLL_STEP as isize);
             }
-            KeyCode::PageDown | KeyCode::Char(']') => {
+            Key::PageDown | Key::Char(']') => {
                 return self.scroll_log(-(LOG_SCROLL_STEP as isize));
             }
-            KeyCode::End => return self.log_scroll = 0,
-            KeyCode::Char('e') => return self.share_chronicle(),
+            Key::End => return self.log_scroll = 0,
+            Key::Char('e') => return self.share_chronicle(),
             _ => {}
         }
         let human = self.current_is_human();
-        let confirm = matches!(code, KeyCode::Enter | KeyCode::Char(' '));
+        let confirm = matches!(key, Key::Enter | Key::Space);
         match &mut self.phase {
             Phase::GameOver(_) => {
                 // Not Space: it may be a late tap meant to hurry the
                 // computer, and would skip the chance to review or share.
-                if matches!(code, KeyCode::Enter | KeyCode::Char('n')) {
+                if matches!(key, Key::Enter | Key::Char('n')) {
                     self.new_game(now);
-                } else if code == KeyCode::Char('v') {
+                } else if key == Key::Char('v') {
                     self.start_review();
-                } else if code == KeyCode::Char('x') && self.start_review() {
-                    self.toggle_review_practice();
+                } else if key == Key::Char('x') {
+                    self.start_practice();
                 }
             }
             // Space/Enter skips an animation, for anyone.
@@ -954,7 +1073,7 @@ impl App {
                 }
             }
             Phase::AwaitRoll => {
-                if confirm || code == KeyCode::Char('r') {
+                if confirm || key == Key::Char('r') {
                     self.roll(now);
                 }
             }
@@ -967,20 +1086,20 @@ impl App {
                 options, selected, ..
             } => {
                 let n = options.len();
-                match code {
-                    KeyCode::Left | KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => {
+                match key {
+                    Key::Left | Key::Up | Key::BackTab | Key::Char('k') => {
                         *selected = (*selected + n - 1) % n
                     }
-                    KeyCode::Right | KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => {
+                    Key::Right | Key::Down | Key::Tab | Key::Char('j') => {
                         *selected = (*selected + 1) % n
                     }
-                    KeyCode::Char(c @ '1'..='9') => {
+                    Key::Char(c @ '1'..='9') => {
                         let i = c as usize - '1' as usize;
                         if i < n {
                             self.play(i, now);
                         }
                     }
-                    KeyCode::Char('h') => self.show_hint(),
+                    Key::Char('h') => self.show_hint(),
                     _ if confirm => {
                         let i = *selected;
                         self.play(i, now);
@@ -1281,6 +1400,9 @@ impl App {
         }
         self.hint = Some(hint);
         self.push_log(text);
+        if self.review.is_none() {
+            self.autosave(self.dice.map(|d| d.tips));
+        }
     }
 
     /// The hint's reason for the highlighted move, and whether that move is
@@ -1550,37 +1672,37 @@ impl App {
         }
     }
 
-    fn review_key(&mut self, code: KeyCode) {
-        match code {
-            KeyCode::Esc | KeyCode::Char('v') => self.leave_review(),
-            KeyCode::Char('b') => self.review_biggest_mistake(),
-            KeyCode::Char('x') => self.toggle_review_practice(),
-            KeyCode::Char('h') if self.review_concealed() => self.reveal_review(None),
-            KeyCode::Enter | KeyCode::Char(' ') if self.review_concealed() => {
+    fn review_key(&mut self, key: Key) {
+        match key {
+            Key::Esc | Key::Char('v') => self.leave_review(),
+            Key::Char('b') => self.review_biggest_mistake(),
+            Key::Char('x') => self.toggle_review_practice(),
+            Key::Char('h') if self.review_concealed() => self.reveal_practice(),
+            Key::Enter | Key::Space if self.review_concealed() => {
                 if let Phase::Choosing { selected, .. } = self.phase {
                     self.reveal_review(Some(selected));
                 }
             }
-            KeyCode::Char(c @ '1'..='9') if self.review_concealed() => {
+            Key::Char(c @ '1'..='9') if self.review_concealed() => {
                 self.reveal_review(Some(c as usize - '1' as usize));
             }
-            KeyCode::Left | KeyCode::Char('p') => self.review_step_by(-1, false),
-            KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => self.review_step_by(1, false),
-            KeyCode::Tab => self.review_step_by(1, true),
-            KeyCode::BackTab => self.review_step_by(-1, true),
-            KeyCode::Up | KeyCode::Down | KeyCode::Char('k') | KeyCode::Char('j') => {
+            Key::Left => self.review_step_by(-1, false),
+            Key::Right | Key::Enter | Key::Space => self.review_step_by(1, false),
+            Key::Tab => self.review_step_by(1, true),
+            Key::BackTab => self.review_step_by(-1, true),
+            Key::Up | Key::Down | Key::Char('k') | Key::Char('j') => {
                 if let Phase::Choosing {
                     options, selected, ..
                 } = &mut self.phase
                 {
                     let n = options.len();
-                    let up = matches!(code, KeyCode::Up | KeyCode::Char('k'));
+                    let up = matches!(key, Key::Up | Key::Char('k'));
                     *selected = (*selected + if up { n - 1 } else { 1 }) % n;
                 }
             }
-            KeyCode::PageUp | KeyCode::Char('[') => self.scroll_log(LOG_SCROLL_STEP as isize),
-            KeyCode::PageDown | KeyCode::Char(']') => self.scroll_log(-(LOG_SCROLL_STEP as isize)),
-            KeyCode::Char('e') => self.share_chronicle(),
+            Key::PageUp | Key::Char('[') => self.scroll_log(LOG_SCROLL_STEP as isize),
+            Key::PageDown | Key::Char(']') => self.scroll_log(-(LOG_SCROLL_STEP as isize)),
+            Key::Char('e') => self.share_chronicle(),
             _ => {}
         }
     }
@@ -1951,10 +2073,6 @@ mod tests {
     use super::*;
     use rand::SeedableRng;
 
-    fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent::from(code)
-    }
-
     /// A game in instant mode (no animations), for testing turn flow.
     fn game_app(light: Controller, dark: Controller) -> (App, Time) {
         let mut app = App::new(42);
@@ -1993,14 +2111,14 @@ mod tests {
         app.new_game(Time::ZERO);
         app.show_help = false;
         let before = app.game;
-        app.handle_key(KeyEvent::from(KeyCode::Char('p')), Time::ZERO);
+        app.handle_key(Key::Char('p'), Time::ZERO);
         assert!(app.paths_visible());
         assert_eq!(app.game, before);
         assert_eq!(app.route_marker(Player::Light, 2, 6), Some((12, '→')));
         assert_eq!(app.route_marker(Player::Dark, 2, 6), Some((16, '←')));
         assert_eq!(app.route_marker(Player::Light, 1, 6), Some((11, '↓')));
         assert_eq!(app.route_marker(Player::Dark, 1, 6), Some((11, '↑')));
-        app.handle_key(KeyEvent::from(KeyCode::Char('p')), Time::ZERO);
+        app.handle_key(Key::Char('p'), Time::ZERO);
         assert!(!app.paths_visible());
         app.show_paths = true;
         app.game = GameState::new();
@@ -2077,7 +2195,7 @@ mod tests {
         app.animations = true;
         app.resolve_roll(0b1111, now);
         app.play(0, now);
-        app.handle_key(key(KeyCode::Enter), now);
+        app.handle_key(Key::Enter, now);
         assert_eq!(
             std::mem::take(&mut app.sound_cues),
             vec![Cue::Move, Cue::Rosette]
@@ -2108,12 +2226,12 @@ mod tests {
     #[test]
     fn menu_ticks_only_when_keyboard_input_changes_something() {
         let mut app = App::new(9);
-        app.handle_key(key(KeyCode::Char('x')), Time::ZERO);
+        app.handle_key(Key::Char('x'), Time::ZERO);
         assert!(app.sound_cues.is_empty());
-        app.handle_key(key(KeyCode::Up), Time::ZERO);
+        app.handle_key(Key::Up, Time::ZERO);
         assert_eq!(std::mem::take(&mut app.sound_cues), vec![Cue::Menu]);
-        app.handle_key(key(KeyCode::Char('m')), Time::ZERO);
-        app.handle_key(key(KeyCode::Down), Time::ZERO);
+        app.handle_key(Key::Char('m'), Time::ZERO);
+        app.handle_key(Key::Down, Time::ZERO);
         assert!(app.sound_cues.is_empty());
     }
 
@@ -2139,17 +2257,17 @@ mod tests {
             }
             app.pass(Time::ZERO);
         }
-        app.handle_key(key(KeyCode::Char('m')), Time::ZERO);
+        app.handle_key(Key::Char('m'), Time::ZERO);
         assert!(!app.sound_enabled);
         assert!(app.sound_cues.is_empty());
         app.cue(Cue::Dice);
         assert!(app.sound_cues.is_empty());
         for _ in 0..20 {
-            app.handle_key(key(KeyCode::Char('-')), Time::ZERO);
+            app.handle_key(Key::Char('-'), Time::ZERO);
         }
         assert_eq!(app.sound_volume, 0.0);
         for _ in 0..20 {
-            app.handle_key(key(KeyCode::Char('+')), Time::ZERO);
+            app.handle_key(Key::Char('+'), Time::ZERO);
         }
         assert_eq!(app.sound_volume, 1.0);
     }
@@ -2159,23 +2277,23 @@ mod tests {
         let mut app = App::new(1);
         let now = Time::ZERO;
         assert_eq!(app.screen, Screen::Menu);
-        app.handle_key(key(KeyCode::Up), now); // Animation
-        app.handle_key(key(KeyCode::Enter), now);
+        app.handle_key(Key::Up, now); // Animation
+        app.handle_key(Key::Enter, now);
         assert!(!app.animations);
-        app.handle_key(key(KeyCode::Up), now); // Rules
-        app.handle_key(key(KeyCode::Up), now); // Dark
-        app.handle_key(key(KeyCode::Right), now);
+        app.handle_key(Key::Up, now); // Rules
+        app.handle_key(Key::Up, now); // Dark
+        app.handle_key(Key::Right, now);
         assert_eq!(app.controllers[1], Controller::Computer(Difficulty::Hard));
-        app.handle_key(key(KeyCode::Right), now);
+        app.handle_key(Key::Right, now);
         assert_eq!(app.controllers[1], Controller::Computer(Difficulty::Expert));
-        app.handle_key(key(KeyCode::Right), now);
+        app.handle_key(Key::Right, now);
         assert_eq!(app.controllers[1], Controller::Human); // wraps
-        app.handle_key(key(KeyCode::Down), now); // Rules
-        app.handle_key(key(KeyCode::Right), now);
+        app.handle_key(Key::Down, now); // Rules
+        app.handle_key(Key::Right, now);
         assert_eq!(app.rules, Rules::Masters);
-        app.handle_key(key(KeyCode::Down), now); // Animation
-        app.handle_key(key(KeyCode::Down), now); // New game
-        app.handle_key(key(KeyCode::Enter), now);
+        app.handle_key(Key::Down, now); // Animation
+        app.handle_key(Key::Down, now); // New game
+        app.handle_key(Key::Enter, now);
         assert_eq!(app.screen, Screen::Game);
         assert_eq!(app.phase, Phase::AwaitRoll);
         assert_eq!(app.game.rules(), Rules::Masters);
@@ -2188,10 +2306,10 @@ mod tests {
         assert_eq!(app.deadline(), None, "humans are never auto-played");
         // Roll until we get a move (a 0 roll passes).
         for _ in 0..20 {
-            app.handle_key(key(KeyCode::Char(' ')), now);
+            app.handle_key(Key::Space, now);
             match app.phase {
                 Phase::Choosing { .. } => break,
-                Phase::NoMoves { .. } => app.handle_key(key(KeyCode::Enter), now),
+                Phase::NoMoves { .. } => app.handle_key(Key::Enter, now),
                 _ => unreachable!(),
             }
         }
@@ -2199,7 +2317,7 @@ mod tests {
         let Some(opt) = app.selected_move() else {
             panic!("expected a move")
         };
-        app.handle_key(key(KeyCode::Enter), now);
+        app.handle_key(Key::Enter, now);
         assert_eq!(app.game.waiting(mover), 6);
         assert!(app.game.occupies(mover, opt.mv.to));
         assert!(app.log.last().unwrap().contains("enters a piece"));
@@ -2213,7 +2331,7 @@ mod tests {
         app.screen = Screen::Game;
         app.game = GameState::from_positions(Player::Light, light, dark).unwrap();
         app.resolve_roll((1u8 << roll) - 1, Time::ZERO);
-        app.handle_key(key(KeyCode::Char('h')), Time::ZERO);
+        app.handle_key(Key::Char('h'), Time::ZERO);
         app
     }
 
@@ -2242,7 +2360,7 @@ mod tests {
     #[test]
     fn hint_reason_follows_the_cursor() {
         let mut app = hinted([9, 0, 0, 0, 0, 0, 0], [7, 6, 0, 0, 0, 0, 0], 3);
-        app.handle_key(key(KeyCode::Right), Time::ZERO);
+        app.handle_key(Key::Right, Time::ZERO);
         assert_eq!(app.hint_reason(), Some((false, "leaves 9 at 63% risk")));
     }
 
@@ -2269,7 +2387,7 @@ mod tests {
         );
         assert_eq!(app.game, before);
         assert!(app.hint.is_none());
-        app.handle_key(key(KeyCode::Left), now);
+        app.handle_key(Key::Left, now);
         let preview = app.move_preview().unwrap();
         assert!(preview.starts_with("enter on 4"));
         assert!(!preview.contains("leaves rosette"));
@@ -2322,9 +2440,9 @@ mod tests {
             options,
             selected: 0,
         };
-        app.handle_key(key(KeyCode::Left), now);
+        app.handle_key(Key::Left, now);
         assert_eq!(app.selected_move().unwrap().mv, Move { from: 6, to: 7 });
-        app.handle_key(key(KeyCode::Char('2')), now);
+        app.handle_key(Key::Char('2'), now);
         assert!(app.game.occupies(Player::Light, 4), "3 → 4 played");
     }
 
@@ -2345,9 +2463,9 @@ mod tests {
     #[test]
     fn human_keys_ignored_on_computer_turn_except_hurry() {
         let (mut app, now) = game_app(Controller::Computer(Difficulty::Easy), Controller::Human);
-        app.handle_key(key(KeyCode::Char('r')), now);
+        app.handle_key(Key::Char('r'), now);
         assert_eq!(app.phase, Phase::AwaitRoll);
-        app.handle_key(key(KeyCode::Char(' ')), now);
+        app.handle_key(Key::Space, now);
         assert_ne!(app.phase, Phase::AwaitRoll, "space hurries the AI");
     }
 
@@ -2376,7 +2494,7 @@ mod tests {
         // Computer-vs-computer games stay off the leaderboard.
         assert_eq!(app.leaderboard.total(Rules::Finkel).played, 0);
         assert_eq!(app.deadline(), None);
-        app.handle_key(key(KeyCode::Char('n')), now);
+        app.handle_key(Key::Char('n'), now);
         assert_eq!(app.game, GameState::new());
     }
 
@@ -2386,7 +2504,7 @@ mod tests {
             if let Phase::GameOver(winner) = app.phase {
                 return winner;
             }
-            app.handle_key(key(KeyCode::Enter), now);
+            app.handle_key(Key::Enter, now);
             now += PASS_DELAY;
             app.update(now);
         }
@@ -2424,7 +2542,7 @@ mod tests {
         );
         assert_eq!(app.log.last(), Some(&expected));
         // A rematch counts again; human-vs-human doesn't count at all.
-        app.handle_key(key(KeyCode::Char('n')), now);
+        app.handle_key(Key::Char('n'), now);
         assert_eq!(app.tally, [Tally::default(); 2]);
         play_out(&mut app, now);
         assert_eq!(
@@ -2444,22 +2562,22 @@ mod tests {
             game_app(Controller::Human, Controller::Computer(Difficulty::Medium));
         // Nobody has thrown yet: walking away is free.
         assert_eq!(app.forfeit_level(), None);
-        app.handle_key(key(KeyCode::Esc), now);
+        app.handle_key(Key::Esc, now);
         app.menu_selected = MenuItem::Start;
-        app.handle_key(key(KeyCode::Enter), now);
+        app.handle_key(Key::Enter, now);
         assert_eq!(app.leaderboard.total(Rules::Finkel).played, 0);
 
         // Throw once, leave for the menu, and start again.
-        app.handle_key(key(KeyCode::Enter), now);
+        app.handle_key(Key::Enter, now);
         now += PASS_DELAY;
         app.update(now);
         assert_eq!(app.forfeit_level(), Some(Difficulty::Medium));
-        app.handle_key(key(KeyCode::Esc), now);
+        app.handle_key(Key::Esc, now);
         // Even if the menu now names other players, the forfeit is the
         // abandoned game's.
         app.controllers[1] = Controller::Computer(Difficulty::Hard);
         app.menu_selected = MenuItem::Start;
-        app.handle_key(key(KeyCode::Enter), now);
+        app.handle_key(Key::Enter, now);
         let r = app.leaderboard.record(Rules::Finkel, Difficulty::Medium);
         assert_eq!((r.played, r.won), (1, 0));
         assert_eq!(app.leaderboard.total(Rules::Finkel).played, 1);
@@ -2475,7 +2593,7 @@ mod tests {
 
         // Two humans never forfeit.
         let (mut friends, now) = game_app(Controller::Human, Controller::Human);
-        friends.handle_key(key(KeyCode::Enter), now);
+        friends.handle_key(Key::Enter, now);
         friends.update(now + PASS_DELAY);
         assert_eq!(friends.forfeit_level(), None);
     }
@@ -2531,7 +2649,7 @@ mod tests {
     fn biggest_mistake_uses_loss_and_keeps_the_earliest_tie() {
         let mut app = practice_fixture();
         app.toggle_review_practice();
-        app.handle_key(key(KeyCode::Char('b')), Time::ZERO);
+        app.handle_key(Key::Char('b'), Time::ZERO);
         assert_eq!(app.review.as_ref().unwrap().index, 1);
         assert!(app.review_concealed());
         assert!(app.hint.is_none());
@@ -2549,27 +2667,27 @@ mod tests {
             app.leaderboard,
             app.resumable.clone(),
         );
-        app.handle_key(key(KeyCode::Char('x')), Time::ZERO);
+        app.handle_key(Key::Char('x'), Time::ZERO);
         assert!(app.review_concealed());
         assert_eq!(app.review_played(), None);
         assert_eq!(app.review_grade(), None);
         assert!(app.hint.is_none() && app.hint_reason().is_none());
         assert!(matches!(app.phase, Phase::Choosing { selected: 0, .. }));
         let position = app.game;
-        app.handle_key(key(KeyCode::Char('9')), Time::ZERO);
+        app.handle_key(Key::Char('9'), Time::ZERO);
         assert!(app.review_concealed()); // invalid option must not reveal
-        app.handle_key(key(KeyCode::Down), Time::ZERO);
-        app.handle_key(key(KeyCode::Enter), Time::ZERO);
+        app.handle_key(Key::Down, Time::ZERO);
+        app.handle_key(Key::Enter, Time::ZERO);
         assert_eq!(app.review_attempt(), Some(1));
         assert_eq!(app.review_grade(), Some(Grade::Mistake));
         assert_eq!(app.game, position);
         assert_eq!(app.review.as_ref().unwrap().index, 0);
         assert!(app.hint.is_some());
-        app.handle_key(key(KeyCode::Right), Time::ZERO);
+        app.handle_key(Key::Right, Time::ZERO);
         assert_eq!(app.review.as_ref().unwrap().index, 1);
         assert!(app.review_concealed() && app.hint.is_none());
         assert_eq!(app.review_attempt(), None);
-        app.handle_key(key(KeyCode::Char('h')), Time::ZERO);
+        app.handle_key(Key::Char('h'), Time::ZERO);
         assert!(!app.review_concealed());
         assert_eq!(app.review_attempt(), None);
         assert_eq!(app.review_played(), Some(1));
@@ -2584,7 +2702,7 @@ mod tests {
             ),
             history
         );
-        app.handle_key(key(KeyCode::Esc), Time::ZERO);
+        app.handle_key(Key::Esc, Time::ZERO);
         assert_eq!((app.game, app.phase, app.dice), end);
     }
 
@@ -2597,7 +2715,7 @@ mod tests {
             if click {
                 app.play_option(0, Time::ZERO);
             } else {
-                app.handle_key(key(KeyCode::Char('1')), Time::ZERO);
+                app.handle_key(Key::Char('1'), Time::ZERO);
             }
             assert_eq!(app.review_attempt(), Some(0));
             assert_eq!(app.review_grade(), Some(Grade::Best));
@@ -2630,7 +2748,7 @@ mod tests {
         let end_game = app.game;
         let log_len = app.log.len();
 
-        app.handle_key(key(KeyCode::Char('v')), now);
+        app.handle_key(Key::Char('v'), now);
         let review = app.review.clone().expect("review started");
         assert_eq!(review.steps.len(), app.decisions.len());
         assert_eq!(review.index, 0);
@@ -2675,19 +2793,19 @@ mod tests {
         }
 
         // Step through; playing a move does nothing but select it.
-        app.handle_key(key(KeyCode::Right), now);
+        app.handle_key(Key::Right, now);
         assert_eq!(
             app.review.as_ref().unwrap().index,
             1.min(review.steps.len() - 1)
         );
-        app.handle_key(key(KeyCode::Left), now);
-        app.handle_key(key(KeyCode::Left), now);
+        app.handle_key(Key::Left, now);
+        app.handle_key(Key::Left, now);
         assert_eq!(app.review.as_ref().unwrap().index, 0);
-        app.handle_key(key(KeyCode::Down), now);
-        app.handle_key(key(KeyCode::Char('1')), now);
+        app.handle_key(Key::Down, now);
+        app.handle_key(Key::Char('1'), now);
         assert_eq!(app.game, first.decision.game);
         // Tab finds the next slip, if there is one.
-        app.handle_key(key(KeyCode::Tab), now);
+        app.handle_key(Key::Tab, now);
         let at = app.review.as_ref().unwrap().index;
         let next_slip = review.steps[1..]
             .iter()
@@ -2697,20 +2815,20 @@ mod tests {
 
         // Leaving puts the finished game back; reviewing again doesn't
         // repeat the summary.
-        app.handle_key(key(KeyCode::Esc), now);
+        app.handle_key(Key::Esc, now);
         assert!(app.review.is_none());
         assert_eq!(app.game, end_game);
         assert_eq!(app.phase, Phase::GameOver(winner));
         assert_eq!(app.screen, Screen::Game);
-        app.handle_key(key(KeyCode::Char('v')), now);
-        app.handle_key(key(KeyCode::Esc), now);
+        app.handle_key(Key::Char('v'), now);
+        app.handle_key(Key::Esc, now);
         assert_eq!(app.log.len(), log_len + 1);
 
         // A stray Space doesn't throw the finished game away…
-        app.handle_key(key(KeyCode::Char(' ')), now);
+        app.handle_key(Key::Space, now);
         assert_eq!(app.phase, Phase::GameOver(winner));
         // …but Enter starts a new one, with a clean slate.
-        app.handle_key(key(KeyCode::Enter), now);
+        app.handle_key(Key::Enter, now);
         assert!(app.decisions.is_empty() && app.review.is_none());
     }
 
@@ -2747,9 +2865,9 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
 
         again.menu_selected = MenuItem::Leaderboard;
-        again.handle_key(key(KeyCode::Enter), now);
+        again.handle_key(Key::Enter, now);
         assert_eq!(again.screen, Screen::Leaderboard);
-        again.handle_key(key(KeyCode::Esc), now);
+        again.handle_key(Key::Esc, now);
         assert_eq!(again.screen, Screen::Menu);
     }
 
@@ -2760,7 +2878,7 @@ mod tests {
             app.push_log(format!("entry {i}"));
         }
         let len = app.log.len();
-        app.handle_key(key(KeyCode::PageUp), now);
+        app.handle_key(Key::PageUp, now);
         assert_eq!(app.log_scroll, LOG_SCROLL_STEP);
         app.push_log("newer".into());
         assert_eq!(
@@ -2770,9 +2888,9 @@ mod tests {
         );
         app.scroll_log(1000);
         assert_eq!(app.log_scroll, len, "clamped to the first entry");
-        app.handle_key(key(KeyCode::Char(']')), now);
+        app.handle_key(Key::Char(']'), now);
         assert_eq!(app.log_scroll, len - LOG_SCROLL_STEP);
-        app.handle_key(key(KeyCode::End), now);
+        app.handle_key(Key::End, now);
         assert_eq!(app.log_scroll, 0);
     }
 
@@ -2782,7 +2900,7 @@ mod tests {
         let (mut app, now) = game_app(Controller::Human, Controller::Computer(Difficulty::Medium));
         app.use_chronicle_dir(dir.clone());
         let winner = play_out(&mut app, now);
-        app.handle_key(key(KeyCode::Char('e')), now);
+        app.handle_key(Key::Char('e'), now);
         let text = app.clipboard.take().expect("clipboard text");
         assert!(text.starts_with("The Royal Game of Ur: game record\nLight: Human\n"));
         assert!(text.contains("Dark: Computer · Medium\n"));
@@ -2833,7 +2951,7 @@ mod tests {
     fn dice_tumble_then_settle() {
         let (mut app, now) = game_app(Controller::Human, Controller::Human);
         app.animations = true;
-        app.handle_key(key(KeyCode::Char(' ')), now);
+        app.handle_key(Key::Space, now);
         let Phase::Rolling { tips, .. } = app.phase else {
             panic!("expected rolling")
         };
@@ -2863,7 +2981,7 @@ mod tests {
     fn piece_hops_square_by_square_then_commits() {
         let (mut app, now) = human_app_with_position([2, 0, 0, 0, 0, 0, 0], [0; 7]);
         force_roll(&mut app, 3, now);
-        app.handle_key(key(KeyCode::Char('2')), now); // 2 → 5 (option 1 is entering)
+        app.handle_key(Key::Char('2'), now); // 2 → 5 (option 1 is entering)
         let before = app.game;
         let mut seen = Vec::new();
         for i in 0..3 {
@@ -2887,7 +3005,7 @@ mod tests {
         let (mut app, now) = human_app_with_position([5, 0, 0, 0, 0, 0, 0], [7, 0, 0, 0, 0, 0, 0]);
         force_roll(&mut app, 2, now);
         let i = app.options().iter().position(|o| o.mv.from == 5).unwrap();
-        app.handle_key(key(KeyCode::Char((b'1' + i as u8) as char)), now);
+        app.handle_key(Key::Char((b'1' + i as u8) as char), now);
         app.update(now + STEP_TIME);
         let a = app.piece_animation().unwrap();
         assert!(a.landed && a.impact);
@@ -2903,9 +3021,9 @@ mod tests {
     fn space_skips_animations() {
         let (mut app, now) = human_app_with_position([2, 0, 0, 0, 0, 0, 0], [0; 7]);
         force_roll(&mut app, 3, now);
-        app.handle_key(key(KeyCode::Char('2')), now);
+        app.handle_key(Key::Char('2'), now);
         assert!(app.is_animating());
-        app.handle_key(key(KeyCode::Char(' ')), now);
+        app.handle_key(Key::Space, now);
         assert!(!app.is_animating());
         assert!(app.game.occupies(Player::Light, 5));
     }
@@ -2930,7 +3048,7 @@ mod tests {
         // Capturing Dark's advanced piece on 10 is clearly best.
         let (mut app, now) = human_app_with_position([7, 0, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0, 0]);
         force_roll(&mut app, 3, now);
-        app.handle_key(key(KeyCode::Char('h')), now);
+        app.handle_key(Key::Char('h'), now);
         assert!(!app.show_help, "h is hint now, not help");
         let hint = app.hint.clone().expect("hint shown");
         let best = app.options()[hint.best].mv;
@@ -2948,14 +3066,14 @@ mod tests {
         assert!(hint.loss.iter().all(|&l| l >= 0.0));
         assert!(app.log.last().unwrap().starts_with("Hint for Light"));
         // Choosing a move clears the hint.
-        app.handle_key(key(KeyCode::Enter), now);
+        app.handle_key(Key::Enter, now);
         assert_eq!(app.hint, None);
     }
 
     #[test]
     fn hint_does_nothing_outside_choosing() {
         let (mut app, now) = game_app(Controller::Human, Controller::Human);
-        app.handle_key(key(KeyCode::Char('h')), now);
+        app.handle_key(Key::Char('h'), now);
         assert_eq!(app.hint, None);
         assert_eq!(app.phase, Phase::AwaitRoll);
     }
@@ -2963,7 +3081,7 @@ mod tests {
     #[test]
     fn escape_returns_to_menu_and_stops_clock() {
         let (mut app, now) = game_app(Controller::Computer(Difficulty::Easy), Controller::Human);
-        app.handle_key(key(KeyCode::Esc), now);
+        app.handle_key(Key::Esc, now);
         assert_eq!(app.screen, Screen::Menu);
         assert_eq!(app.deadline(), None);
         app.update(now + PASS_DELAY);
@@ -2973,9 +3091,9 @@ mod tests {
     #[test]
     fn help_overlay_swallows_next_key() {
         let (mut app, now) = game_app(Controller::Human, Controller::Human);
-        app.handle_key(key(KeyCode::Char('?')), now);
+        app.handle_key(Key::Char('?'), now);
         assert!(app.show_help);
-        app.handle_key(key(KeyCode::Char(' ')), now);
+        app.handle_key(Key::Space, now);
         assert!(!app.show_help);
         assert_eq!(app.phase, Phase::AwaitRoll, "key closed help, did not roll");
     }
@@ -2983,13 +3101,10 @@ mod tests {
     #[test]
     fn quit_keys() {
         let mut app = App::new(0);
-        app.handle_key(key(KeyCode::Char('q')), Time::ZERO);
+        app.handle_key(Key::Char('q'), Time::ZERO);
         assert!(app.should_quit);
         let mut app = App::new(0);
-        app.handle_key(
-            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-            Time::ZERO,
-        );
+        app.handle_key(Key::CtrlC, Time::ZERO);
         assert!(app.should_quit);
     }
 
@@ -2998,16 +3113,16 @@ mod tests {
         let mut app = App::new(1);
         let now = Time::ZERO;
         assert!(!app.menu_items().contains(&MenuItem::Continue));
-        app.handle_key(key(KeyCode::Enter), now); // New game
+        app.handle_key(Key::Enter, now); // New game
         assert!(app.resumable.is_some(), "saved at the start of the turn");
-        app.handle_key(key(KeyCode::Esc), now);
+        app.handle_key(Key::Esc, now);
         assert_eq!(app.screen, Screen::Menu);
         assert_eq!(app.menu_items()[0], MenuItem::Continue);
         assert_eq!(app.menu_selected, MenuItem::Continue);
         // Navigation wraps through the extra row.
-        app.handle_key(key(KeyCode::Up), now);
+        app.handle_key(Key::Up, now);
         assert_eq!(app.menu_selected, MenuItem::Quit);
-        app.handle_key(key(KeyCode::Down), now);
+        app.handle_key(Key::Down, now);
         assert_eq!(app.menu_selected, MenuItem::Continue);
     }
 
@@ -3015,7 +3130,7 @@ mod tests {
     fn resuming_after_a_throw_shows_the_same_throw() {
         let (mut app, now) = game_app(Controller::Human, Controller::Human);
         app.animations = true;
-        app.handle_key(key(KeyCode::Char(' ')), now); // throw: dice tumbling
+        app.handle_key(Key::Space, now); // throw: dice tumbling
         let Phase::Rolling { tips, .. } = app.phase else {
             panic!("expected rolling")
         };
@@ -3023,8 +3138,8 @@ mod tests {
         let log = app.log.clone();
 
         // Quit mid-tumble, come back: the same throw is waiting.
-        app.handle_key(key(KeyCode::Esc), now);
-        app.handle_key(key(KeyCode::Enter), now); // Continue
+        app.handle_key(Key::Esc, now);
+        app.handle_key(Key::Enter, now); // Continue
         assert_eq!(app.screen, Screen::Game);
         assert_eq!(app.dice.unwrap().tips, tips);
         let resumed_phase_ok = matches!(app.phase, Phase::Choosing { .. } | Phase::NoMoves { .. });
@@ -3037,12 +3152,12 @@ mod tests {
         let (mut app, now) = human_app_with_position([3, 0, 0, 0, 0, 0, 0], [6, 0, 0, 0, 0, 0, 0]);
         app.animations = false;
         force_roll(&mut app, 2, now);
-        app.handle_key(key(KeyCode::Enter), now); // play 3 → 5
+        app.handle_key(Key::Enter, now); // play 3 → 5
         let game = app.game;
         assert_eq!(game.turn(), Player::Dark);
-        app.handle_key(key(KeyCode::Esc), now);
+        app.handle_key(Key::Esc, now);
         app.controllers = [Controller::Computer(Difficulty::Easy); 2]; // menu fiddling
-        app.handle_key(key(KeyCode::Enter), now);
+        app.handle_key(Key::Enter, now);
         assert_eq!(app.game, game);
         assert_eq!(app.phase, Phase::AwaitRoll);
         assert_eq!(
@@ -3059,10 +3174,10 @@ mod tests {
         app.autosave(None);
         assert!(app.resumable.is_some());
         force_roll(&mut app, 2, now);
-        app.handle_key(key(KeyCode::Enter), now);
+        app.handle_key(Key::Enter, now);
         assert_eq!(app.phase, Phase::GameOver(Player::Light));
         assert!(app.resumable.is_none());
-        app.handle_key(key(KeyCode::Esc), now);
+        app.handle_key(Key::Esc, now);
         assert!(!app.menu_items().contains(&MenuItem::Continue));
     }
 
@@ -3076,12 +3191,63 @@ mod tests {
         app.animations = false;
         let now = Time::ZERO;
         app.new_game(now);
-        app.handle_key(key(KeyCode::Char(' ')), now);
+        app.handle_key(Key::Space, now);
 
         let mut again = App::new(5);
         again.use_save_file(path.clone());
         assert_eq!(again.resumable, app.resumable);
         assert_eq!(again.menu_selected, MenuItem::Continue);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn uppercase_shortcuts_and_masters_review_paths_work_consistently() {
+        let mut app = App::new(1);
+        app.handle_key(Key::Char('M'), Time::ZERO);
+        assert!(!app.sound_enabled);
+        app.handle_key(Key::Char('Q'), Time::ZERO);
+        assert!(app.should_quit);
+
+        // In Masters review, P toggles routes and never collides with stepping back.
+        let mut app = practice_fixture();
+        app.game = GameState::with_rules(Rules::Masters);
+        for step in &mut app.review.as_mut().unwrap().steps {
+            step.decision.game = GameState::from_positions_in(
+                Rules::Masters,
+                Player::Light,
+                [0, 0, 0, 0, 0, 1, 3],
+                [0; 7],
+            )
+            .unwrap();
+        }
+        app.show_review_step(1);
+        assert_eq!(app.review.as_ref().unwrap().index, 1);
+        app.handle_key(Key::Char('p'), Time::ZERO);
+        assert!(app.paths_visible());
+        assert_eq!(app.review.as_ref().unwrap().index, 1);
+        app.handle_key(Key::Char('P'), Time::ZERO);
+        assert!(!app.paths_visible());
+        assert_eq!(app.review.as_ref().unwrap().index, 1);
+    }
+
+    #[test]
+    fn hint_and_inflight_move_survive_escape_and_continue() {
+        let (mut app, now) = human_app_with_position([7, 0, 0, 0, 0, 0, 0], [10, 0, 0, 0, 0, 0, 0]);
+        force_roll(&mut app, 3, now);
+        app.handle_key(Key::Char('H'), now);
+        assert_eq!(app.tally[Player::Light.index()].hints, 1);
+        app.handle_key(Key::Esc, now);
+        assert!(app.resume(now));
+        assert_eq!(app.tally[Player::Light.index()].hints, 1);
+        assert!(app.log.iter().any(|l| l.starts_with("Hint for Light")));
+
+        // Pressing Esc mid-animation commits the chosen move instead of undoing it.
+        app.handle_key(Key::Char('2'), now); // 7 → 10 capture
+        assert!(matches!(app.phase, Phase::Moving { .. }));
+        app.handle_key(Key::Esc, now);
+        assert_eq!(app.screen, Screen::Menu);
+        assert!(app.resume(now));
+        assert!(app.game.occupies(Player::Light, 10));
+        assert_eq!(app.game.turn(), Player::Dark);
     }
 }

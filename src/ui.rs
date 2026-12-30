@@ -559,7 +559,10 @@ fn footer_hint(app: &App) -> &'static str {
         Phase::GameOver(_) => "Enter rematch · v review · x practice · e share · Esc menu",
         Phase::Rolling { .. } | Phase::Moving { .. } => "Space skip · Esc menu · ? rules · q quit",
         _ if !app.current_is_human() => "Space hurry · Esc menu · ? rules · q quit",
-        Phase::AwaitRoll => "Space roll · P paths · e share · Esc menu · ? rules",
+        Phase::AwaitRoll if app.game.rules() == Rules::Masters => {
+            "Space roll · P paths · e share · Esc menu · ? rules"
+        }
+        Phase::AwaitRoll => "Space roll · e share · Esc menu · ? rules",
         Phase::Choosing { .. } => "←→ select · Enter play · 1-9 pick · h hint · ? rules · Esc menu",
         Phase::NoMoves { .. } => "Space continue · Esc menu · ? rules",
     }
@@ -1338,11 +1341,9 @@ fn draw_help(frame: &mut Frame, area: Rect, mode: Mode, rules: Rules) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::Time;
-    use crate::app::{AI_DELAY, App};
+    use crate::app::{AI_DELAY, App, Key, Time};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use ratatui::crossterm::event::{KeyCode, KeyEvent};
     use ur_game::ai::Difficulty;
 
     fn render(app: &App, w: u16, h: u16) -> String {
@@ -1565,7 +1566,7 @@ mod tests {
         app.phase = Phase::GameOver(Player::Light);
         app.screen = Screen::Game;
         app.log.push("SPOILER FROM CHRONICLE".into());
-        app.handle_key(KeyEvent::from(KeyCode::Char('x')), Time::ZERO);
+        app.handle_key(Key::Char('x'), Time::ZERO);
         assert!(app.review_concealed());
         for (w, h) in [(MIN_W, MIN_H), (COMPACT_MIN_W, COMPACT_MIN_H), (160, 50)] {
             let out = render(&app, w, h);
@@ -1573,7 +1574,7 @@ mod tests {
             assert!(!out.contains("▸ played") && !out.contains('★'), "{out}");
             assert!(!out.contains("SPOILER FROM CHRONICLE"), "{out}");
         }
-        app.handle_key(KeyEvent::from(KeyCode::Char('1')), Time::ZERO);
+        app.handle_key(Key::Char('1'), Time::ZERO);
         let out = render(&app, 160, 50);
         assert!(out.contains("retry:") && out.contains("▸ played"), "{out}");
         assert!(
@@ -1594,13 +1595,13 @@ mod tests {
         let mut now = Time::ZERO;
         app.new_game(now);
         while !matches!(app.phase, Phase::GameOver(_)) {
-            app.handle_key(KeyEvent::from(KeyCode::Enter), now);
+            app.handle_key(Key::Enter, now);
             now += AI_DELAY * 2;
             app.update(now);
         }
         let over = render(&app, MIN_W, MIN_H);
         assert!(over.contains("v review"), "{over}");
-        app.handle_key(KeyEvent::from(KeyCode::Char('v')), now);
+        app.handle_key(Key::Char('v'), now);
         let steps = app.review.as_ref().unwrap().steps.len();
         for i in 0..steps {
             for (w, h) in [(MIN_W, MIN_H), (COMPACT_MIN_W, COMPACT_MIN_H), (160, 50)] {
@@ -1613,7 +1614,7 @@ mod tests {
                     );
                 }
             }
-            app.handle_key(KeyEvent::from(KeyCode::Right), now);
+            app.handle_key(Key::Right, now);
         }
     }
 
@@ -1688,7 +1689,7 @@ mod tests {
         // Squares run to 16.
         assert!(out.contains("16") && out.contains("15"), "{out}");
         // The rules screen explains Masters.
-        app.handle_key(KeyEvent::from(KeyCode::Char('?')), now);
+        app.handle_key(Key::Char('?'), now);
         let out = render(&app, MIN_W, MIN_H);
         assert!(
             out.contains("Masters rules") && out.contains("no marks"),
@@ -1705,13 +1706,13 @@ mod tests {
         // With a game to continue, all six rows still fit.
         app.controllers[1] = Controller::Computer(Difficulty::Hard);
         app.new_game(Time::ZERO);
-        app.handle_key(KeyEvent::from(KeyCode::Esc), Time::ZERO);
+        app.handle_key(Key::Esc, Time::ZERO);
         for size in [(COMPACT_MIN_W, COMPACT_MIN_H), (MIN_W, MIN_H)] {
             let out = render(&app, size.0, size.1);
             assert!(out.contains("▶ Continue (Human vs Hard)"), "{out}");
             assert!(out.contains("Quit"), "{out}");
         }
-        app.handle_key(KeyEvent::from(KeyCode::Char('?')), Time::ZERO);
+        app.handle_key(Key::Char('?'), Time::ZERO);
         let out = render(&app, COMPACT_MIN_W, COMPACT_MIN_H);
         assert!(out.contains("Rosettes give another throw"), "{out}");
     }
@@ -1738,9 +1739,21 @@ mod tests {
     }
 
     #[test]
+    fn footer_only_advertises_paths_in_masters() {
+        let mut finkel = App::new(0);
+        finkel.new_game(Time::ZERO);
+        assert!(!footer_hint(&finkel).contains("P paths"));
+
+        let mut masters = App::new(0);
+        masters.rules = Rules::Masters;
+        masters.new_game(Time::ZERO);
+        assert!(footer_hint(&masters).contains("P paths"));
+    }
+
+    #[test]
     fn renders_help_overlay() {
         let mut app = App::new(0);
-        app.handle_key(KeyEvent::from(KeyCode::Char('?')), Time::ZERO);
+        app.handle_key(Key::Char('?'), Time::ZERO);
         assert!(render(&app, 100, 30).contains("How to play"));
     }
 }

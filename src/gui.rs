@@ -8,12 +8,10 @@
 //! to fit the window, so the game looks the same at any size.
 
 use crate::app::{
-    App, Grade, MenuItem, MoveOption, Phase, Screen, Time, entry_player, risk_percent,
+    App, Grade, Key, MenuItem, MoveOption, Phase, Screen, Time, entry_player, risk_percent,
 };
 use crate::stats::{Outcome, Record};
 use macroquad::prelude::*;
-
-use ratatui::crossterm::event::{KeyCode as Key, KeyEvent, KeyModifiers};
 use std::f32::consts::PI;
 use ur_game::game::{
     COLS, Move, PIECES_PER_PLAYER, Player, ROWS, Rules, START, is_board_cell, is_rosette_cell,
@@ -67,6 +65,21 @@ fn move_row_rect(count: usize, index: usize) -> Rect {
 
 fn move_list_hit(count: usize, mouse: Vec2) -> Option<usize> {
     (0..count).find(|&i| move_row_rect(count, i).contains(mouse))
+}
+
+/// Horizontal bounds `(left, right)` available for the top status text,
+/// clear of the `Menu` button on the left and `Paths (P)` (in Masters) on the right.
+fn status_bounds(rules: Rules) -> (f32, f32) {
+    let left = BOARD_X - 8.0 + 90.0 + 12.0;
+    let right = match rules {
+        Rules::Masters => PANEL_X - 18.0 - 142.0 - 12.0,
+        Rules::Finkel => PANEL_X - 16.0,
+    };
+    (left, right)
+}
+
+fn paths_button_rect() -> Rect {
+    Rect::new(PANEL_X - 18.0 - 142.0, 16.0, 142.0, 34.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -159,7 +172,7 @@ async fn main_loop(mut app: App) {
         match app.screen {
             Screen::Menu => ui.menu(&mut app, now),
             Screen::Game => ui.game(&mut app, now),
-            Screen::Leaderboard => ui.leaderboard(&mut app, now),
+            Screen::Leaderboard => ui.leaderboard(&mut app),
         }
         if let Some(text) = app.clipboard.take() {
             macroquad::miniquad::window::clipboard_set(&text);
@@ -167,18 +180,20 @@ async fn main_loop(mut app: App) {
         if app.show_help {
             ui.help(&mut app, click && help_open);
         }
-        ui.sound_control(&mut app, now);
+        ui.sound_control(&mut app);
         audio.update(&mut app);
         next_frame().await;
     }
 }
 
-/// Keyboard input goes through the same handler as the terminal version.
+/// Keyboard input translates macroquad keys into front-end-agnostic [`Key`]s.
 fn handle_keys(app: &mut App, now: Time) {
     let shift = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
+    let ctrl = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl);
     for key in get_keys_pressed() {
-        let code = match key {
-            KeyCode::Space => Key::Char(' '),
+        let translated = match key {
+            KeyCode::C if ctrl => Key::CtrlC,
+            KeyCode::Space => Key::Space,
             KeyCode::Enter | KeyCode::KpEnter => Key::Enter,
             KeyCode::Escape => Key::Esc,
             KeyCode::Left => Key::Left,
@@ -187,23 +202,20 @@ fn handle_keys(app: &mut App, now: Time) {
             KeyCode::Down => Key::Down,
             KeyCode::Tab if shift => Key::BackTab,
             KeyCode::Tab => Key::Tab,
-            KeyCode::F1 => Key::F(1),
+            KeyCode::F1 => Key::Help,
             KeyCode::PageUp => Key::PageUp,
             KeyCode::PageDown => Key::PageDown,
             KeyCode::End => Key::End,
+            KeyCode::Backspace | KeyCode::Delete | KeyCode::Home | KeyCode::Insert => Key::Other,
             _ => continue,
         };
-        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), now);
+        app.handle_key(translated, now);
     }
     while let Some(c) = get_char_pressed() {
-        if c.is_ascii_graphic() {
-            app.handle_key(KeyEvent::new(Key::Char(c), KeyModifiers::NONE), now);
+        if !ctrl && c.is_ascii_graphic() {
+            app.handle_key(Key::Char(c), now);
         }
     }
-}
-
-fn press(app: &mut App, code: Key, now: Time) {
-    app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), now);
 }
 
 // ---------------------------------------------------------------------------
@@ -638,12 +650,8 @@ impl Ui<'_> {
                     self.arrow(vec2(vx - 110.0, ry + mid), -1.0, color);
                     self.arrow(vec2(vx + 110.0, ry + mid), 1.0, color);
                     if hover && self.clicked {
-                        let code = if self.mouse.x < vx {
-                            Key::Left
-                        } else {
-                            Key::Right
-                        };
-                        press(app, code, now);
+                        let step = if self.mouse.x < vx { -1 } else { 1 };
+                        app.step_menu_item(step);
                     }
                 }
                 MenuItem::Continue | MenuItem::Start | MenuItem::Leaderboard | MenuItem::Quit => {
@@ -665,7 +673,7 @@ impl Ui<'_> {
                         _ => "Quit".to_string(),
                     };
                     if self.button(&label, rx, ry, rw, row_h - 8.0, selected) {
-                        press(app, Key::Enter, now);
+                        app.activate_menu_item(now);
                     }
                 }
             }
@@ -731,7 +739,7 @@ impl Ui<'_> {
         self.board_input(app, now);
         self.dice(app, now);
         self.moves(app, now);
-        self.log(app, now);
+        self.log(app);
         self.footer(app);
         self.top_buttons(app, now);
         if app.review.is_some() {
@@ -758,24 +766,28 @@ impl Ui<'_> {
         }
     }
 
+    fn status_fit(&self, rules: Rules, width: f32, base_size: f32) -> (f32, f32) {
+        let (left, right) = status_bounds(rules);
+        let avail = (right - left).max(1.0);
+        let scale = (avail / width.max(1.0)).min(1.0);
+        let shown_w = width * scale;
+        let center = 460.0_f32.clamp(left + shown_w / 2.0, right - shown_w / 2.0);
+        (center, base_size * scale)
+    }
+
     fn status(&self, app: &App) {
         let turn = app.game.turn();
+        let rules = app.game.rules();
         if let Some(review) = &app.review {
             let step = review.step();
             if app.review_concealed() {
-                self.text(
-                    &format!(
-                        "Practice {}/{} · {turn}: choose a move",
-                        review.index + 1,
-                        review.steps.len()
-                    ),
-                    460.0,
-                    44.0,
-                    24.0,
-                    ACCENT,
-                    true,
-                    Align::Center,
+                let text = format!(
+                    "Practice {}/{} · {turn}: choose a move",
+                    review.index + 1,
+                    review.steps.len()
                 );
+                let (cx, size) = self.status_fit(rules, self.text_width(&text, 24.0, true), 24.0);
+                self.text(&text, cx, 44.0, size, ACCENT, true, Align::Center);
                 return;
             }
             let evaluated = app.review_attempt().unwrap_or(step.played);
@@ -797,19 +809,21 @@ impl Ui<'_> {
                     ""
                 }
             );
-            let full = self.text_width(&head, 24.0, true) + self.text_width(&grade, 24.0, true);
-            let x = 460.0 - full / 2.0;
+            let raw_full = self.text_width(&head, 24.0, true) + self.text_width(&grade, 24.0, true);
+            let (cx, size) = self.status_fit(rules, raw_full, 24.0);
+            let head_w = self.text_width(&head, size, true);
+            let full = head_w + self.text_width(&grade, size, true);
+            let x = cx - full / 2.0;
             self.text(
                 &head,
                 x,
                 44.0,
-                24.0,
+                size,
                 player_text_color(turn),
                 true,
                 Align::Left,
             );
-            let x = x + self.text_width(&head, 24.0, true);
-            self.text(&grade, x, 44.0, 24.0, color, true, Align::Left);
+            self.text(&grade, x + head_w, 44.0, size, color, true, Align::Left);
             return;
         }
         let who = match app.controller(turn) {
@@ -823,7 +837,7 @@ impl Ui<'_> {
             Phase::Moving { .. } => format!("{who} moves"),
             Phase::NoMoves { roll } => format!("{who} threw {roll}: no move, the turn passes"),
             _ if app.waiting_for_expert() => {
-                let note = app.expert.note(app.game.rules()).unwrap_or_default();
+                let note = app.expert.note(rules).unwrap_or_default();
                 format!("{who} is {note}…")
             }
             _ if thinking => format!("{who} is thinking…"),
@@ -834,7 +848,8 @@ impl Ui<'_> {
             Phase::GameOver(w) => player_text_color(w),
             _ => player_text_color(turn),
         };
-        self.text(&text, 460.0, 44.0, 26.0, color, true, Align::Center);
+        let (cx, size) = self.status_fit(rules, self.text_width(&text, 26.0, true), 26.0);
+        self.text(&text, cx, 44.0, size, color, true, Align::Center);
     }
 
     fn selection_preview(&self, app: &App) {
@@ -1190,7 +1205,7 @@ impl Ui<'_> {
         let clickable =
             can_throw || matches!(app.phase, Phase::NoMoves { .. } | Phase::Rolling { .. });
         if clickable && self.clicked && self.hovered(x, y, PANEL_W, DICE_H) {
-            press(app, Key::Char(' '), now);
+            app.dice_action(now);
         }
     }
 
@@ -1314,7 +1329,7 @@ impl Ui<'_> {
                 x + 14.0
             } else {
                 if self.button("Hint (H)", x + 14.0, hint_y, 120.0, 28.0, false) {
-                    press(app, Key::Char('h'), now);
+                    app.request_hint();
                     return; // This click belongs only to Hint.
                 }
                 x + 146.0
@@ -1322,7 +1337,7 @@ impl Ui<'_> {
             if app.review_concealed()
                 && self.button("Reveal (H)", x + 14.0, hint_y, 120.0, 28.0, false)
             {
-                press(app, Key::Char('h'), now);
+                app.reveal_practice();
                 return;
             }
             if let Some((is_best, why)) = app.hint_reason() {
@@ -1336,7 +1351,7 @@ impl Ui<'_> {
         }
     }
 
-    fn log(&self, app: &mut App, now: Time) {
+    fn log(&self, app: &mut App) {
         let (x, y) = (PANEL_X, LOG_Y);
         let title = if app.log_scroll > 0 {
             format!("Chronicle · {} back", app.log_scroll)
@@ -1384,7 +1399,7 @@ impl Ui<'_> {
             return;
         }
         if self.button("Share (E)", x + PANEL_W - 112.0, y + 9.0, 98.0, 26.0, false) {
-            press(app, Key::Char('e'), now);
+            app.share_chronicle();
         }
         // The mouse wheel scrolls back through the game.
         if self.hovered(x, y, PANEL_W, LOG_H) {
@@ -1424,7 +1439,7 @@ impl Ui<'_> {
         }
     }
 
-    fn leaderboard(&self, app: &mut App, now: Time) {
+    fn leaderboard(&self, app: &mut App) {
         let (w, h) = (1040.0, 540.0);
         let (x, y) = ((CANVAS_W - w) / 2.0, 80.0);
         self.panel(x, y, w, h, "");
@@ -1563,7 +1578,7 @@ impl Ui<'_> {
             38.0,
             false,
         ) {
-            press(app, Key::Right, now);
+            app.switch_leaderboard_rules();
         }
         if self.button(
             "Back",
@@ -1573,7 +1588,7 @@ impl Ui<'_> {
             38.0,
             false,
         ) {
-            press(app, Key::Esc, now);
+            app.leave_leaderboard();
         }
     }
 
@@ -1602,7 +1617,7 @@ impl Ui<'_> {
         self.text(text, 460.0, FOOTER_Y, 16.0, DIM, false, Align::Center);
     }
 
-    fn sound_control(&self, app: &mut App, now: Time) {
+    fn sound_control(&self, app: &mut App) {
         let label = if app.sound_enabled {
             format!("Sound {}%", (app.sound_volume * 100.0).round() as u8)
         } else {
@@ -1614,7 +1629,7 @@ impl Ui<'_> {
             (PANEL_X, 16.0)
         };
         if self.button(&label, x, y, 140.0, 34.0, false) {
-            press(app, Key::Char('m'), now);
+            app.toggle_sound();
         }
         if app.screen != Screen::Game {
             self.text(
@@ -1630,27 +1645,28 @@ impl Ui<'_> {
     }
 
     fn top_buttons(&self, app: &mut App, now: Time) {
-        if app.game.rules() == Rules::Masters
-            && self.button(
+        if app.game.rules() == Rules::Masters {
+            let r = paths_button_rect();
+            if self.button(
                 if app.show_paths {
                     "Paths on (P)"
                 } else {
                     "Paths (P)"
                 },
-                144.0,
-                16.0,
-                142.0,
-                34.0,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
                 app.show_paths,
-            )
-        {
-            press(app, Key::Char('p'), now);
+            ) {
+                app.toggle_paths();
+            }
         }
         if self.button("Menu", BOARD_X - 8.0, 16.0, 90.0, 34.0, false) {
-            press(app, Key::Esc, now);
+            app.return_to_menu(now);
         }
         if self.button("Rules", PANEL_X + PANEL_W - 90.0, 16.0, 90.0, 34.0, false) {
-            press(app, Key::Char('?'), now);
+            app.open_help();
         }
     }
 
@@ -1677,12 +1693,12 @@ impl Ui<'_> {
             Align::Center,
         );
         if self.button("Rematch", x + 30.0, y + 90.0, 140.0, 40.0, true) {
-            press(app, Key::Enter, now);
+            app.new_game(now);
         }
         if !app.decisions.is_empty()
             && self.button("Review (V)", x + 190.0, y + 90.0, 140.0, 40.0, false)
         {
-            press(app, Key::Char('v'), now);
+            app.start_review();
         }
         if !app.decisions.is_empty()
             && self.button(
@@ -1694,10 +1710,10 @@ impl Ui<'_> {
                 false,
             )
         {
-            press(app, Key::Char('x'), now);
+            app.start_practice();
         }
         if self.button("Menu", x + w - 170.0, y + 90.0, 140.0, 40.0, false) {
-            press(app, Key::Esc, now);
+            app.return_to_menu(now);
         }
     }
 
@@ -1838,7 +1854,7 @@ mod tests {
             assert!(old_row.contains(hint_center));
             assert_eq!(move_list_hit(options.len(), hint_center), None);
             let before = app.game;
-            app.handle_key(KeyEvent::from(Key::Char('h')), Time::ZERO);
+            app.request_hint();
             assert!(app.hint.is_some());
             assert_eq!(app.game, before);
             // Selecting another row must also leave the held rosette alone.
@@ -1866,5 +1882,17 @@ mod tests {
                 assert_eq!(move_list_hit(count, vec2(PANEL_X + 74.0, y)), None);
             }
         }
+    }
+
+    #[test]
+    fn status_bounds_stay_clear_of_menu_and_paths_buttons() {
+        let menu_right = BOARD_X - 8.0 + 90.0;
+        let paths = paths_button_rect();
+        assert!(paths.x > menu_right);
+        assert!(paths.x + paths.w < PANEL_X);
+        let (f_left, f_right) = status_bounds(Rules::Finkel);
+        assert!(f_left > menu_right && f_right < PANEL_X);
+        let (m_left, m_right) = status_bounds(Rules::Masters);
+        assert!(m_left > menu_right && m_right < paths.x);
     }
 }
